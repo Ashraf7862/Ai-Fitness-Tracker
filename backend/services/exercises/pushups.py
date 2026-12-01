@@ -1,179 +1,140 @@
-import cv2
-import mediapipe as mp
-import numpy as np
-import tempfile
-import os
-
-mp_pose = mp.solutions.pose
-mp_draw = mp.solutions.drawing_utils
-
-
-def calc_angle(a, b, c):
-    a, b, c = np.array(a), np.array(b), np.array(c)
-    r = np.arctan2(c[1]-b[1], c[0]-b[0]) - np.arctan2(a[1]-b[1], a[0]-b[0])
-    angle = abs(r * 180.0 / np.pi)
-    return 360 - angle if angle > 180 else angle
+from services.exercises.pose_utils import (
+    BaseExerciseAnalyzer,
+    PoseLandmark,
+    calculate_angle,
+    get_point,
+    get_visibility,
+    landmarks_visible,
+    run_video_analysis,
+)
 
 
-# ==========================================================
-# ================== UPLOAD VIDEO MODE =====================
-# ==========================================================
-# =====================================================
-# ========== UPLOAD VIDEO PROCESS (FIXED) =============
-# =====================================================
-def process_pushup_video(file):
-    temp = tempfile.mkdtemp()
-    input_path = os.path.join(temp, "input.mp4")
-    output_path = os.path.join(temp, "output.mp4")
+class PushupAnalyzer(BaseExerciseAnalyzer):
+    exercise_name = "Push-ups"
+    metric_type = "reps"
 
-    # Save uploaded file
-    with open(input_path, "wb") as f:
-        f.write(file.read())
+    def __init__(self):
+        super().__init__()
+        self.position = "UP"
+        self.attempted_descent = False
+        self.shallow_attempts = 0
+        self.asymmetry_warnings = 0
+        self.alignment_warnings = 0
 
-    cap = cv2.VideoCapture(input_path)
-    w, h = int(cap.get(3)), int(cap.get(4))
-    fps = int(cap.get(5)) or 25
+    def _analyze_landmarks(self, lm, dt: float) -> None:
+        required = [
+            int(PoseLandmark.LEFT_SHOULDER),
+            int(PoseLandmark.LEFT_ELBOW),
+            int(PoseLandmark.LEFT_WRIST),
+            int(PoseLandmark.RIGHT_SHOULDER),
+            int(PoseLandmark.RIGHT_ELBOW),
+            int(PoseLandmark.RIGHT_WRIST),
+        ]
+        if not landmarks_visible(lm, required, 0.35):
+            self.low_visibility_frames += 1
+            self.status = "LOW VISIBILITY"
+            self.feedback = "Position your upper body and both arms clearly in frame."
+            self.form_quality = "medium"
+            return
 
-    # IMPORTANT: use avc1 for browser playback!
-    out = cv2.VideoWriter(
-        output_path,
-        cv2.VideoWriter_fourcc(*'avc1'),
-        fps,
-        (w, h)
+        ls = get_point(lm, PoseLandmark.LEFT_SHOULDER)
+        le = get_point(lm, PoseLandmark.LEFT_ELBOW)
+        lw = get_point(lm, PoseLandmark.LEFT_WRIST)
+        rs = get_point(lm, PoseLandmark.RIGHT_SHOULDER)
+        re = get_point(lm, PoseLandmark.RIGHT_ELBOW)
+        rw = get_point(lm, PoseLandmark.RIGHT_WRIST)
+
+        la = calculate_angle(ls, le, lw)
+        ra = calculate_angle(rs, re, rw)
+        avg = (la + ra) / 2.0
+        self.primary_angle = avg
+        self.angles.append(avg)
+
+        # Optional back alignment check when hip & ankle are visible
+        back_sag = False
+        if landmarks_visible(
+            lm,
+            [int(PoseLandmark.LEFT_HIP), int(PoseLandmark.LEFT_ANKLE)],
+            0.4,
+        ):
+            hip_angle = calculate_angle(
+                ls,
+                get_point(lm, PoseLandmark.LEFT_HIP),
+                get_point(lm, PoseLandmark.LEFT_ANKLE),
+            )
+            if hip_angle < 150:
+                back_sag = True
+                self.alignment_warnings += 1
+
+        if la > 160 and ra > 160:
+            if self.position == "UP" and self.attempted_descent:
+                self.shallow_attempts += 1
+                self.feedback = "Lower your chest closer to the floor for a full rep."
+                self.form_quality = "medium"
+            elif back_sag:
+                self.feedback = "Keep your back straight and core tight."
+                self.form_quality = "medium"
+            else:
+                self.feedback = "Good posture! Lower smoothly to begin your push-up."
+                self.form_quality = "good"
+            self.position = "UP"
+            self.attempted_descent = False
+            self.status = "UP"
+            return
+
+        if la < 90 and ra < 90 and self.position == "UP":
+            self.total += 1
+            self.position = "DOWN"
+            self.attempted_descent = False
+            self.status = "DOWN"
+            if 70 <= la <= 100 and 70 <= ra <= 100:
+                self.correct += 1
+                self.feedback = "Rep completed! Strong push-up depth."
+                self.form_quality = "good"
+            else:
+                self.incorrect += 1
+                self.feedback = "Too deep — aim for a controlled 70°–100° elbow bend."
+                self.form_quality = "poor"
+            return
+
+        if self.position == "UP" and avg < 145:
+            self.attempted_descent = True
+
+        self.status = self.position
+        if back_sag:
+            self.feedback = "Keep your back straight — engage your core."
+            self.form_quality = "medium"
+        elif abs(la - ra) > 22:
+            self.asymmetry_warnings += 1
+            self.feedback = "Keep both arms balanced as you press."
+            self.form_quality = "medium"
+        elif self.position == "UP":
+            self.feedback = "Lower your body a little more."
+            self.form_quality = "medium"
+        else:
+            self.feedback = "Push smoothly back up to full arm extension."
+            self.form_quality = "good"
+
+    def _generate_coaching_notes(self, accuracy: float) -> tuple[list[str], list[str]]:
+        did_well, to_improve = super()._generate_coaching_notes(accuracy)
+        if self.alignment_warnings > 5:
+            to_improve.append("Keep your back and hips in a straight plank line throughout the set.")
+        elif self.total > 0 and self.alignment_warnings == 0:
+            did_well.append("Maintained steady torso alignment without hip sagging.")
+        if self.asymmetry_warnings > 5:
+            to_improve.append("Press evenly through both arms to avoid leaning to one side.")
+        if self.shallow_attempts > 0:
+            to_improve.append(
+                f"Detected {self.shallow_attempts} partial descent(s) — bend elbows below 90° to complete full reps."
+            )
+        return did_well, to_improve
+
+
+def process_pushup_video(file) -> dict:
+    return run_video_analysis(
+        file,
+        "pushups",
+        PushupAnalyzer(),
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
     )
-
-    total = correct = incorrect = 0
-    position = "UP"
-    angles = []
-
-    with mp_pose.Pose(min_detection_confidence=0.5,
-                      min_tracking_confidence=0.5) as pose:
-
-        while cap.isOpened():
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            res = pose.process(rgb)
-            img = frame.copy()
-
-            if res.pose_landmarks:
-                lm = res.pose_landmarks.landmark
-                L = lambda p: [lm[p].x, lm[p].y]
-
-                ls, le, lw = L(11), L(13), L(15)
-                rs, re, rw = L(12), L(14), L(16)
-
-                la = calc_angle(ls, le, lw)
-                ra = calc_angle(rs, re, rw)
-                avg = (la + ra) / 2
-                angles.append(avg)
-
-                # push-up logic
-                if la > 160 and ra > 160:
-                    position = "UP"
-                if la < 90 and ra < 90 and position == "UP":
-                    total += 1
-                    position = "DOWN"
-                    if 70 <= la <= 100 and 70 <= ra <= 100:
-                        correct += 1
-                    else:
-                        incorrect += 1
-
-                mp_draw.draw_landmarks(img, res.pose_landmarks, mp_pose.POSE_CONNECTIONS)
-
-                # overlay live stats
-                cv2.putText(img, f"Reps: {total}", (30,40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255,0), 2)
-                cv2.putText(img, f"Correct: {correct}", (30,80), cv2.FONT_HERSHEY_SIMPLEX, 1, (0,200,0), 2)
-                cv2.putText(img, f"Incorrect: {incorrect}", (30,120), cv2.FONT_HERSHEY_SIMPLEX, 1, (0,0,255), 2)
-                acc = (correct/total*100) if total>0 else 0
-                cv2.putText(img, f"Acc: {acc:.1f}%", (30,160), cv2.FONT_HERSHEY_SIMPLEX, 1, (255,255,0), 2)
-
-                # angle top-right
-                cv2.putText(img, f"Elbow Angle: {avg:.1f}", (w-260, 40),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
-
-            out.write(img)
-
-    cap.release()
-    out.release()
-
-    avg_angle = sum(angles)/len(angles) if angles else 0
-    acc = (correct/total*100) if total else 0
-
-    return output_path, total, correct, incorrect, acc, avg_angle
-
-# ==========================================================
-# ===================== LIVE MODE ==========================
-# ==========================================================
-def run_pushup_live():
-    import cv2
-    import mediapipe as mp
-    import numpy as np
-
-    mp_pose = mp.solutions.pose
-    mp_draw = mp.solutions.drawing_utils
-
-    def calc_angle(a, b, c):
-        a, b, c = np.array(a), np.array(b), np.array(c)
-        r = np.arctan2(c[1]-b[1], c[0]-b[0]) - np.arctan2(a[1]-b[1], a[0]-b[0])
-        angle = abs(r * 180.0 / np.pi)
-        return 360 - angle if angle > 180 else angle
-
-    cap = cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-
-    total = correct = incorrect = 0
-    position = "UP"
-    angles = []
-
-    with mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5) as pose:
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            frame = cv2.resize(frame, (1280, 720))
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            res = pose.process(rgb)
-
-            if res.pose_landmarks:
-                l = res.pose_landmarks.landmark
-                L = lambda p: [l[p].x, l[p].y]
-
-                ls, le, lw = L(11), L(13), L(15)
-                rs, re, rw = L(12), L(14), L(16)
-
-                la = calc_angle(ls, le, lw)
-                ra = calc_angle(rs, re, rw)
-
-                avg_angle = (la + ra) / 2
-                angles.append(avg_angle)
-
-                if la > 160 and ra > 160:
-                    position = "UP"
-                if la < 90 and ra < 90 and position == "UP":
-                    total += 1
-                    position = "DOWN"
-                    if 70 <= la <= 100 and 70 <= ra <= 100:
-                        correct += 1
-                    else:
-                        incorrect += 1
-
-                mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_pose.POSE_CONNECTIONS)
-
-            acc = (correct / total * 100) if total else 0
-
-            cv2.putText(frame, f"Reps: {total}", (30,50), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0,255,0), 2)
-            cv2.putText(frame, f"Correct: {correct}", (30,100), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0,200,0), 2)
-            cv2.putText(frame, f"Incorrect: {incorrect}", (30,150), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0,0,255), 2)
-            cv2.putText(frame, f"Acc: {acc:.1f}%", (30,200), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255,255,0), 2)
-            cv2.putText(frame, f"Elbow Angle: {avg_angle:.1f}", (900, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0,255,255), 2)
-
-            # 🔥 IMPORTANT FIX: yield expected 6 values
-            yield (frame, total, correct, incorrect, acc, angles)
-
-    cap.release()
-    yield None

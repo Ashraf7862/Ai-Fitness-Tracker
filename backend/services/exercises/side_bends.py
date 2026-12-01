@@ -1,182 +1,107 @@
-import cv2
-import mediapipe as mp
-import numpy as np
-import tempfile, os, subprocess
 import math
 
-mp_pose = mp.solutions.pose
-mp_draw = mp.solutions.drawing_utils
-
-def process_side_bends_video(uploaded_file):
-    temp = tempfile.mkdtemp()
-    input_path = os.path.join(temp, "input.mp4")
-    avi_path   = os.path.join(temp, "processed.avi")
-    final_mp4  = os.path.join(temp, "final_output.mp4")
-
-    with open(input_path, "wb") as f:
-        f.write(uploaded_file.read())
-
-    cap = cv2.VideoCapture(input_path)
-    fps = int(cap.get(cv2.CAP_PROP_FPS)) or 25
-    out_w, out_h = 960, 540
-    fourcc = cv2.VideoWriter_fourcc(*"XVID")
-    out = cv2.VideoWriter(avi_path, fourcc, fps, (out_w, out_h))
-
-    total = correct = incorrect = 0
-    state = "STANDING"
-    has_left = False
-    has_right = False
-    left_good = False
-    right_good = False
-
-    pose = mp_pose.Pose()
-
-    while True:
-        ret, frame = cap.read()
-        if not ret: break
-
-        frame = cv2.resize(frame, (out_w, out_h))
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        res = pose.process(rgb)
-
-        if res.pose_landmarks:
-            lm = res.pose_landmarks.landmark
-            def P(i): return [lm[i].x, lm[i].y]
-
-            ls = P(mp_pose.PoseLandmark.LEFT_SHOULDER)
-            rs = P(mp_pose.PoseLandmark.RIGHT_SHOULDER)
-            lh = P(mp_pose.PoseLandmark.LEFT_HIP)
-            rh = P(mp_pose.PoseLandmark.RIGHT_HIP)
-
-            mid_shoulder = [(ls[0]+rs[0])/2, (ls[1]+rs[1])/2]
-            mid_hip = [(lh[0]+rh[0])/2, (lh[1]+rh[1])/2]
-
-            angle = math.degrees(math.atan2(mid_shoulder[1] - mid_hip[1], mid_shoulder[0] - mid_hip[0]))
-
-            # Normal is ~ -90. Right bend is > -80, Left bend is < -100
-            if angle > -80:
-                has_right = True
-                if angle > -75: right_good = True
-            elif angle < -100:
-                has_left = True
-                if angle < -105: left_good = True
-
-            if -95 < angle < -85:
-                if state != "STANDING" and (has_left and has_right):
-                    total += 1
-                    if left_good and right_good:
-                        correct += 1
-                    else:
-                        incorrect += 1
-                    has_left = False
-                    has_right = False
-                    left_good = False
-                    right_good = False
-                state = "STANDING"
-            elif angle > -80 or angle < -100:
-                state = "BENDING"
-
-            mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_pose.POSE_CONNECTIONS)
-
-        acc = (correct/total*100) if total else 0
-        cv2.putText(frame, f"Total: {total}", (20,60), cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,0),2)
-        cv2.putText(frame, f"Correct: {correct}", (20,110), cv2.FONT_HERSHEY_SIMPLEX,1,(0,200,0),2)
-        cv2.putText(frame, f"Incorrect: {incorrect}", (20,160), cv2.FONT_HERSHEY_SIMPLEX,1,(0,0,255),2)
-        cv2.putText(frame, f"Accuracy: {acc:.1f}%", (20,210), cv2.FONT_HERSHEY_SIMPLEX,1,(255,255,0),2)
-
-        out.write(frame)
-
-    cap.release()
-    out.release()
-
-    # summary frame
-    summary = np.zeros((out_h, out_w, 3), dtype=np.uint8)
-    cv2.putText(summary, "SIDE BENDS SUMMARY", (200,80), cv2.FONT_HERSHEY_SIMPLEX,1.1,(255,255,255),2)
-    cv2.putText(summary, f"Total: {total}", (200,160), cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,0),2)
-    cv2.putText(summary, f"Correct: {correct}", (200,200), cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,0),2)
-    cv2.putText(summary, f"Incorrect: {incorrect}", (200,240), cv2.FONT_HERSHEY_SIMPLEX,1,(0,0,255),2)
-    cv2.putText(summary, f"Accuracy: {acc:.1f}%", (200,280), cv2.FONT_HERSHEY_SIMPLEX,1,(255,255,0),2)
-
-    cap2 = cv2.VideoCapture(avi_path)
-    out2 = cv2.VideoWriter(avi_path.replace(".avi","_final.avi"), fourcc, fps, (out_w, out_h))
-    while True:
-        ret, fr = cap2.read()
-        if not ret: break
-        out2.write(fr)
-    out2.write(summary)
-    cap2.release()
-    out2.release()
-
-    final_input = avi_path.replace(".avi","_final.avi")
-    subprocess.run(["ffmpeg","-y","-i",final_input,"-c:v","libx264","-pix_fmt","yuv420p","-preset","fast",final_mp4],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return final_mp4, total, correct, incorrect, acc, 0
+from services.exercises.pose_utils import (
+    BaseExerciseAnalyzer,
+    PoseLandmark,
+    get_point,
+    landmarks_visible,
+    run_video_analysis,
+)
 
 
-def live_side_bends():
-    cap = cv2.VideoCapture(0)
-    pose = mp_pose.Pose()
+class SideBendsAnalyzer(BaseExerciseAnalyzer):
+    exercise_name = "Standing Side Bends"
+    metric_type = "reps"
 
-    total = correct = incorrect = 0
-    state = "STANDING"
-    has_left = False
-    has_right = False
-    left_good = False
-    right_good = False
+    def __init__(self):
+        super().__init__()
+        self.state = "STANDING"
+        self.has_left = False
+        self.has_right = False
+        self.left_good = False
+        self.right_good = False
 
-    while True:
-        ret, frame = cap.read()
-        if not ret: break
+    def _analyze_landmarks(self, lm, dt: float) -> None:
+        required = [
+            int(PoseLandmark.LEFT_SHOULDER),
+            int(PoseLandmark.RIGHT_SHOULDER),
+            int(PoseLandmark.LEFT_HIP),
+            int(PoseLandmark.RIGHT_HIP),
+        ]
+        if not landmarks_visible(lm, required, 0.35):
+            self.low_visibility_frames += 1
+            self.status = "LOW VISIBILITY"
+            self.feedback = "Face the camera with shoulders and hips visible."
+            self.form_quality = "medium"
+            return
 
-        frame = cv2.resize(frame, (1280, 720))
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        res = pose.process(rgb)
+        ls = get_point(lm, PoseLandmark.LEFT_SHOULDER)
+        rs = get_point(lm, PoseLandmark.RIGHT_SHOULDER)
+        lh = get_point(lm, PoseLandmark.LEFT_HIP)
+        rh = get_point(lm, PoseLandmark.RIGHT_HIP)
 
-        if res.pose_landmarks:
-            lm = res.pose_landmarks.landmark
-            def P(i): return [lm[i].x, lm[i].y]
+        mid_shoulder = [(ls[0] + rs[0]) / 2.0, (ls[1] + rs[1]) / 2.0]
+        mid_hip = [(lh[0] + rh[0]) / 2.0, (lh[1] + rh[1]) / 2.0]
+        angle = math.degrees(
+            math.atan2(mid_shoulder[1] - mid_hip[1], mid_shoulder[0] - mid_hip[0])
+        )
+        self.primary_angle = abs(angle + 90.0)
+        self.angles.append(self.primary_angle)
 
-            ls = P(mp_pose.PoseLandmark.LEFT_SHOULDER)
-            rs = P(mp_pose.PoseLandmark.RIGHT_SHOULDER)
-            lh = P(mp_pose.PoseLandmark.LEFT_HIP)
-            rh = P(mp_pose.PoseLandmark.RIGHT_HIP)
+        if angle > -80:
+            self.has_right = True
+            if angle > -75:
+                self.right_good = True
+            self.state = "BENDING"
+            self.status = "RIGHT BEND"
+            self.feedback = (
+                "Good side stretch! Return upright and bend left."
+                if self.right_good
+                else "Bend slightly further sideways without leaning forward."
+            )
+            self.form_quality = "good" if self.right_good else "medium"
+        elif angle < -100:
+            self.has_left = True
+            if angle < -105:
+                self.left_good = True
+            self.state = "BENDING"
+            self.status = "LEFT BEND"
+            self.feedback = (
+                "Good side stretch! Return upright and bend right."
+                if self.left_good
+                else "Bend slightly further sideways without leaning forward."
+            )
+            self.form_quality = "good" if self.left_good else "medium"
+        elif -95 < angle < -85:
+            if self.state != "STANDING" and self.has_left and self.has_right:
+                self.total += 1
+                if self.left_good and self.right_good:
+                    self.correct += 1
+                    self.feedback = "Rep completed! Balanced stretch on both sides."
+                    self.form_quality = "good"
+                else:
+                    self.incorrect += 1
+                    self.feedback = "Bend a little deeper on both sides for full range."
+                    self.form_quality = "poor"
+                self.has_left = self.has_right = False
+                self.left_good = self.right_good = False
+            elif self.has_left and not self.has_right:
+                self.feedback = "Now bend smoothly to the other side."
+                self.form_quality = "good"
+            elif self.has_right and not self.has_left:
+                self.feedback = "Now bend smoothly to the opposite side."
+                self.form_quality = "good"
+            else:
+                self.feedback = "Good posture! Bend smoothly side to side."
+                self.form_quality = "good"
+            self.state = "STANDING"
+            self.status = "STANDING"
 
-            mid_shoulder = [(ls[0]+rs[0])/2, (ls[1]+rs[1])/2]
-            mid_hip = [(lh[0]+rh[0])/2, (lh[1]+rh[1])/2]
 
-            angle = math.degrees(math.atan2(mid_shoulder[1] - mid_hip[1], mid_shoulder[0] - mid_hip[0]))
-
-            if angle > -80:
-                has_right = True
-                if angle > -75: right_good = True
-            elif angle < -100:
-                has_left = True
-                if angle < -105: left_good = True
-
-            if -95 < angle < -85:
-                if state != "STANDING" and (has_left and has_right):
-                    total += 1
-                    if left_good and right_good:
-                        correct += 1
-                    else:
-                        incorrect += 1
-                    has_left = False
-                    has_right = False
-                    left_good = False
-                    right_good = False
-                state = "STANDING"
-            elif angle > -80 or angle < -100:
-                state = "BENDING"
-
-            mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_pose.POSE_CONNECTIONS)
-
-        acc = (correct/total*100) if total else 0
-        cv2.putText(frame, f"Total: {total}", (20,40), cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,0),2)
-        cv2.putText(frame, f"Correct: {correct}", (20,90), cv2.FONT_HERSHEY_SIMPLEX,1,(0,200,0),2)
-        cv2.putText(frame, f"Incorrect: {incorrect}", (20,140), cv2.FONT_HERSHEY_SIMPLEX,1,(0,0,255),2)
-        cv2.putText(frame, f"Acc: {acc:.1f}%", (20,190), cv2.FONT_HERSHEY_SIMPLEX,1,(255,255,0),2)
-        cv2.putText(frame, f"State: {state}", (20,240), cv2.FONT_HERSHEY_SIMPLEX,1,(255,0,255),2)
-
-        yield frame, total, correct, incorrect, acc, []
-
-    cap.release()
+def process_side_bends_video(uploaded_file) -> dict:
+    return run_video_analysis(
+        uploaded_file,
+        "side_bends",
+        SideBendsAnalyzer(),
+        resize_to=(960, 540),
+    )

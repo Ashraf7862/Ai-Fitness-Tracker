@@ -1,205 +1,90 @@
-import cv2
-import mediapipe as mp
-import numpy as np
-import tempfile
-import os
-import streamlit as st
-
-mp_pose = mp.solutions.pose
-mp_draw = mp.solutions.drawing_utils
-
-
-# =====================================================
-# 📐 ANGLE CALCULATION
-# =====================================================
-def calculate_angle(a, b, c):
-    a, b, c = np.array(a), np.array(b), np.array(c)
-    radians = np.arctan2(c[1]-b[1], c[0]-b[0]) - \
-              np.arctan2(a[1]-b[1], a[0]-b[0])
-    angle = abs(radians * 180 / np.pi)
-    return 360-angle if angle > 180 else angle
+from services.exercises.pose_utils import (
+    BaseExerciseAnalyzer,
+    PoseLandmark,
+    calculate_angle,
+    get_point,
+    get_visibility,
+    run_video_analysis,
+)
 
 
-# =====================================================
-# 🔁 AUTO SIDE SELECTION (LEFT / RIGHT)
-# =====================================================
-def get_best_side(lm):
-    left_vis  = lm[11].visibility + lm[23].visibility
-    right_vis = lm[12].visibility + lm[24].visibility
-
+def get_best_side(lm) -> tuple[int, int, int]:
+    left_vis = get_visibility(lm, PoseLandmark.LEFT_SHOULDER) + get_visibility(lm, PoseLandmark.LEFT_HIP)
+    right_vis = get_visibility(lm, PoseLandmark.RIGHT_SHOULDER) + get_visibility(lm, PoseLandmark.RIGHT_HIP)
     if right_vis > left_vis:
-        return 12, 24, 28   # right shoulder, hip, ankle
-    return 11, 23, 27       # left shoulder, hip, ankle
+        return int(PoseLandmark.RIGHT_SHOULDER), int(PoseLandmark.RIGHT_HIP), int(PoseLandmark.RIGHT_ANKLE)
+    return int(PoseLandmark.LEFT_SHOULDER), int(PoseLandmark.LEFT_HIP), int(PoseLandmark.LEFT_ANKLE)
 
 
-# =====================================================
-# ================= UPLOAD MODE ======================
-# =====================================================
-def process_plank_video(uploaded_file):
+class PlankAnalyzer(BaseExerciseAnalyzer):
+    exercise_name = "Plank"
+    metric_type = "hold"
 
-    temp = tempfile.mkdtemp()
-    input_path = os.path.join(temp, "input.mp4")
-    output_path = os.path.join(temp, "output.mp4")
+    def __init__(self):
+        super().__init__()
+        self.sag_frames = 0
+        self.pike_frames = 0
 
-    with open(input_path, "wb") as f:
-        f.write(uploaded_file.read())
+    def _analyze_landmarks(self, lm, dt: float) -> None:
+        s, h, a = get_best_side(lm)
+        if get_visibility(lm, s) <= 0.5 or get_visibility(lm, h) <= 0.5:
+            self.low_visibility_frames += 1
+            self.status = "ADJUST VIEW"
+            self.feedback = "Position your side profile so shoulders and hips are visible."
+            self.form_quality = "medium"
+            return
 
-    cap = cv2.VideoCapture(input_path)
-    fps = int(cap.get(cv2.CAP_PROP_FPS)) or 25
+        shoulder = get_point(lm, s)
+        hip = get_point(lm, h)
+        ankle = get_point(lm, a)
+        angle = calculate_angle(shoulder, hip, ankle)
+        self.primary_angle = angle
+        self.angles.append(angle)
 
-    out_w, out_h = 1280, 720
-    out = cv2.VideoWriter(
-        output_path,
-        cv2.VideoWriter_fourcc(*"avc1"),
-        fps,
-        (out_w, out_h)
+        self.hold_seconds += dt
+        hip_diff = lm[h].y - lm[s].y
+        hip_offset = abs(hip_diff)
+
+        if hip_offset < 0.05:
+            self.good_frames += 1
+            self.good_hold_seconds += dt
+            self.status = "GOOD PLANK"
+            self.feedback = "Good posture! Keep your core tight and body straight."
+            self.form_quality = "good"
+        elif hip_offset < 0.10:
+            self.medium_frames += 1
+            self.status = "MEDIUM PLANK"
+            if hip_diff > 0:
+                self.sag_frames += 1
+                self.feedback = "Keep your back straight — lift your hips slightly."
+            else:
+                self.pike_frames += 1
+                self.feedback = "Lower your hips slightly to stay level with your shoulders."
+            self.form_quality = "medium"
+        else:
+            self.poor_frames += 1
+            self.status = "POOR PLANK"
+            if hip_diff > 0:
+                self.sag_frames += 1
+                self.feedback = "Hips are sagging — brace your abs and raise your hips."
+            else:
+                self.pike_frames += 1
+                self.feedback = "Hips are too high — lower into a flat plank line."
+            self.form_quality = "poor"
+
+    def _generate_coaching_notes(self, accuracy: float) -> tuple[list[str], list[str]]:
+        did_well, to_improve = super()._generate_coaching_notes(accuracy)
+        if self.sag_frames > self.pike_frames and self.sag_frames > 3:
+            to_improve.append("Avoid letting your lower back sag — squeeze your core and glutes.")
+        elif self.pike_frames > self.sag_frames and self.pike_frames > 3:
+            to_improve.append("Avoid raising your hips above shoulder height.")
+        return did_well, to_improve
+
+
+def process_plank_video(uploaded_file) -> dict:
+    return run_video_analysis(
+        uploaded_file,
+        "plank",
+        PlankAnalyzer(),
+        resize_to=(1280, 720),
     )
-
-    good = medium = poor = 0
-    pose = mp_pose.Pose(min_detection_confidence=0.5,
-                        min_tracking_confidence=0.5)
-
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        res = pose.process(rgb)
-        img = cv2.resize(frame, (out_w, out_h))
-
-        feedback = "NO PERSON"
-        color = (255, 255, 255)
-        angle = 0
-
-        if res.pose_landmarks:
-            lm = res.pose_landmarks.landmark
-            s, h, a = get_best_side(lm)
-
-            if lm[s].visibility > 0.5 and lm[h].visibility > 0.5:
-                shoulder = [lm[s].x, lm[s].y]
-                hip      = [lm[h].x, lm[h].y]
-                ankle    = [lm[a].x, lm[a].y]
-
-                angle = calculate_angle(shoulder, hip, ankle)
-
-                # 🔥 MAIN PLANK LOGIC (HUMAN-LIKE)
-                hip_offset = abs(lm[h].y - lm[s].y)
-
-                if hip_offset < 0.05:
-                    feedback = "GOOD PLANK"
-                    color = (0, 255, 0)
-                    good += 1
-                elif hip_offset < 0.10:
-                    feedback = "MEDIUM PLANK"
-                    color = (0, 255, 255)
-                    medium += 1
-                else:
-                    feedback = "POOR PLANK"
-                    color = (0, 0, 255)
-                    poor += 1
-
-                mp_draw.draw_landmarks(
-                    img, res.pose_landmarks, mp_pose.POSE_CONNECTIONS
-                )
-
-        cv2.putText(img, feedback, (40, 80),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.4, color, 3)
-        cv2.putText(img, f"Angle: {int(angle)}", (1050, 60),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255,255,255), 2)
-
-        out.write(img)
-
-    cap.release()
-    out.release()
-    cv2.destroyAllWindows()
-
-    total = max(1, good + medium + poor)
-    accuracy = (good / total) * 100
-
-    return output_path, total, good, poor, accuracy, 0
-
-
-# =====================================================
-# ================= LIVE MODE =========================
-# =====================================================
-def live_plank():
-
-    pose = mp_pose.Pose(min_detection_confidence=0.5,
-                        min_tracking_confidence=0.5)
-
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        st.error("🚨 Camera not detected!")
-        return
-
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-
-    good = medium = poor = 0
-    angles = []
-
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        res = pose.process(rgb)
-        img = cv2.resize(frame, (1280, 720))
-
-        feedback = "NO PERSON"
-        color = (255, 255, 255)
-        angle = 0
-
-        if res.pose_landmarks:
-            lm = res.pose_landmarks.landmark
-            s, h, a = get_best_side(lm)
-
-            if lm[s].visibility > 0.5 and lm[h].visibility > 0.5:
-                shoulder = [lm[s].x, lm[s].y]
-                hip      = [lm[h].x, lm[h].y]
-                ankle    = [lm[a].x, lm[a].y]
-
-                angle = calculate_angle(shoulder, hip, ankle)
-                angles.append(angle)
-
-                hip_offset = abs(lm[h].y - lm[s].y)
-
-                if hip_offset < 0.05:
-                    feedback = "GOOD PLANK"
-                    color = (0,255,0)
-                    good += 1
-                elif hip_offset < 0.10:
-                    feedback = "MEDIUM PLANK"
-                    color = (0,255,255)
-                    medium += 1
-                else:
-                    feedback = "POOR PLANK"
-                    color = (0,0,255)
-                    poor += 1
-
-                mp_draw.draw_landmarks(
-                    img, res.pose_landmarks, mp_pose.POSE_CONNECTIONS
-                )
-
-        total = max(1, good + medium + poor)
-        accuracy = (good / total) * 100
-
-        cv2.putText(img, feedback, (40, 70),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.3, color, 3)
-        cv2.putText(img, f"GOOD: {good}", (40, 140),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255,0), 2)
-        cv2.putText(img, f"MEDIUM: {medium}", (40, 190),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255,255), 2)
-        cv2.putText(img, f"POOR: {poor}", (40, 240),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0,0,255), 2)
-        cv2.putText(img, f"Acc: {accuracy:.1f}%", (40, 290),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255,255,0), 2)
-        cv2.putText(img, f"Angle: {int(angle)}", (1050, 60),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255,255,255), 2)
-
-        yield img, total, good, poor, accuracy, angles
-
-    cap.release()
-    cv2.destroyAllWindows()

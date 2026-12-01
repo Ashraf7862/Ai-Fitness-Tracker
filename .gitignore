@@ -1,3 +1,16 @@
 *.mp4
+*.webm
 __pycache__/
 temp_videos/
+backend/processed_videos/
+venv/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment secrets
+.env
+.env.*
+!.env.example

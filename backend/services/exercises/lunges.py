@@ -1,177 +1,103 @@
-import cv2
-import mediapipe as mp
-import numpy as np
-import tempfile, os, subprocess
-import math
+from services.exercises.pose_utils import (
+    BaseExerciseAnalyzer,
+    PoseLandmark,
+    calculate_angle,
+    get_point,
+    landmarks_visible,
+    run_video_analysis,
+)
 
-mp_pose = mp.solutions.pose
-mp_draw = mp.solutions.drawing_utils
 
-def get_point(lm, idx):
-    return [lm[idx].x, lm[idx].y]
+class LungesAnalyzer(BaseExerciseAnalyzer):
+    exercise_name = "Lunges"
+    metric_type = "reps"
 
-def calculate_angle(a, b, c):
-    a = np.array(a)
-    b = np.array(b)
-    c = np.array(c)
-    radians = np.arctan2(c[1]-b[1], c[0]-b[0]) - np.arctan2(a[1]-b[1], a[0]-b[0])
-    angle = np.abs(radians*180.0/np.pi)
-    if angle > 180.0:
-        angle = 360 - angle
-    return angle
+    def __init__(self):
+        super().__init__()
+        self.state = "UP"
+        self.min_angle = 180.0
+        self.shallow_reps = 0
 
-def process_lunges_video(uploaded_file):
-    temp = tempfile.mkdtemp()
-    input_path = os.path.join(temp, "input.mp4")
-    avi_path   = os.path.join(temp, "processed.avi")
-    final_mp4  = os.path.join(temp, "final_output.mp4")
+    def _analyze_landmarks(self, lm, dt: float) -> None:
+        required = [
+            int(PoseLandmark.LEFT_HIP),
+            int(PoseLandmark.LEFT_KNEE),
+            int(PoseLandmark.LEFT_ANKLE),
+            int(PoseLandmark.RIGHT_HIP),
+            int(PoseLandmark.RIGHT_KNEE),
+            int(PoseLandmark.RIGHT_ANKLE),
+        ]
+        if not landmarks_visible(lm, required, 0.35):
+            self.low_visibility_frames += 1
+            self.status = "LOW VISIBILITY"
+            self.feedback = "Step back so your hips, knees, and ankles are visible."
+            self.form_quality = "medium"
+            return
 
-    with open(input_path, "wb") as f:
-        f.write(uploaded_file.read())
+        lh = get_point(lm, PoseLandmark.LEFT_HIP)
+        lk = get_point(lm, PoseLandmark.LEFT_KNEE)
+        la = get_point(lm, PoseLandmark.LEFT_ANKLE)
+        rh = get_point(lm, PoseLandmark.RIGHT_HIP)
+        rk = get_point(lm, PoseLandmark.RIGHT_KNEE)
+        ra = get_point(lm, PoseLandmark.RIGHT_ANKLE)
 
-    cap = cv2.VideoCapture(input_path)
-    fps = int(cap.get(cv2.CAP_PROP_FPS)) or 25
-    out_w, out_h = 960, 540
-    fourcc = cv2.VideoWriter_fourcc(*"XVID")
-    out = cv2.VideoWriter(avi_path, fourcc, fps, (out_w, out_h))
+        l_angle = calculate_angle(lh, lk, la)
+        r_angle = calculate_angle(rh, rk, ra)
+        active_angle = min(l_angle, r_angle)
+        self.primary_angle = active_angle
+        self.angles.append(active_angle)
 
-    total = correct = incorrect = 0
-    state = "UP"
-    min_angle = 180
+        if active_angle < 120:
+            self.state = "DOWN"
+            if active_angle < self.min_angle:
+                self.min_angle = active_angle
+            self.status = "DOWN"
+            if self.min_angle > 100:
+                self.feedback = "Lower your body a little more toward a 90° knee bend."
+                self.form_quality = "medium"
+            else:
+                self.feedback = "Good lunge depth! Push back up cleanly."
+                self.form_quality = "good"
+            return
 
-    pose = mp_pose.Pose()
-
-    while True:
-        ret, frame = cap.read()
-        if not ret: break
-
-        frame = cv2.resize(frame, (out_w, out_h))
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        res = pose.process(rgb)
-
-        if res.pose_landmarks:
-            lm = res.pose_landmarks.landmark
-            lh = get_point(lm, mp_pose.PoseLandmark.LEFT_HIP)
-            lk = get_point(lm, mp_pose.PoseLandmark.LEFT_KNEE)
-            la = get_point(lm, mp_pose.PoseLandmark.LEFT_ANKLE)
-            
-            rh = get_point(lm, mp_pose.PoseLandmark.RIGHT_HIP)
-            rk = get_point(lm, mp_pose.PoseLandmark.RIGHT_KNEE)
-            ra = get_point(lm, mp_pose.PoseLandmark.RIGHT_ANKLE)
-
-            l_angle = calculate_angle(lh, lk, la)
-            r_angle = calculate_angle(rh, rk, ra)
-
-            # Use the leg that is bending the most
-            active_angle = min(l_angle, r_angle)
-
-            if active_angle < 120:
-                state = "DOWN"
-                if active_angle < min_angle:
-                    min_angle = active_angle
-            
-            if active_angle > 150 and state == "DOWN":
-                state = "UP"
-                total += 1
-                if 70 <= min_angle <= 100:
-                    correct += 1
+        if active_angle > 150 and self.state == "DOWN":
+            self.state = "UP"
+            self.status = "UP"
+            self.total += 1
+            if 70 <= self.min_angle <= 100:
+                self.correct += 1
+                self.feedback = "Rep completed! Strong lunge depth."
+                self.form_quality = "good"
+            else:
+                self.incorrect += 1
+                if self.min_angle > 100:
+                    self.shallow_reps += 1
+                    self.feedback = "Incorrect lunge depth — lower deeper toward 90°."
                 else:
-                    incorrect += 1
-                min_angle = 180
+                    self.feedback = "Avoid dropping too low — control your knee near 90°."
+                self.form_quality = "poor"
+            self.min_angle = 180.0
+            return
 
-            mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_pose.POSE_CONNECTIONS)
+        self.status = self.state
+        if self.state == "UP":
+            self.feedback = "Step forward and bend both knees smoothly."
+            self.form_quality = "good"
+        else:
+            self.feedback = "Push through your front heel to return upright."
+            self.form_quality = "good"
 
-        acc = (correct/total*100) if total else 0
-        cv2.putText(frame, f"Total: {total}", (20,60), cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,0),2)
-        cv2.putText(frame, f"Correct: {correct}", (20,110), cv2.FONT_HERSHEY_SIMPLEX,1,(0,200,0),2)
-        cv2.putText(frame, f"Incorrect: {incorrect}", (20,160), cv2.FONT_HERSHEY_SIMPLEX,1,(0,0,255),2)
-        cv2.putText(frame, f"Accuracy: {acc:.1f}%", (20,210), cv2.FONT_HERSHEY_SIMPLEX,1,(255,255,0),2)
-
-        out.write(frame)
-
-    cap.release()
-    out.release()
-
-    # summary frame
-    summary = np.zeros((out_h, out_w, 3), dtype=np.uint8)
-    cv2.putText(summary, "LUNGES SUMMARY", (200,80), cv2.FONT_HERSHEY_SIMPLEX,1.1,(255,255,255),2)
-    cv2.putText(summary, f"Total: {total}", (200,160), cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,0),2)
-    cv2.putText(summary, f"Correct: {correct}", (200,200), cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,0),2)
-    cv2.putText(summary, f"Incorrect: {incorrect}", (200,240), cv2.FONT_HERSHEY_SIMPLEX,1,(0,0,255),2)
-    cv2.putText(summary, f"Accuracy: {acc:.1f}%", (200,280), cv2.FONT_HERSHEY_SIMPLEX,1,(255,255,0),2)
-
-    cap2 = cv2.VideoCapture(avi_path)
-    out2 = cv2.VideoWriter(avi_path.replace(".avi","_final.avi"), fourcc, fps, (out_w, out_h))
-    while True:
-        ret, fr = cap2.read()
-        if not ret: break
-        out2.write(fr)
-    out2.write(summary)
-    cap2.release()
-    out2.release()
-
-    final_input = avi_path.replace(".avi","_final.avi")
-    subprocess.run(["ffmpeg","-y","-i",final_input,"-c:v","libx264","-pix_fmt","yuv420p","-preset","fast",final_mp4],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return final_mp4, total, correct, incorrect, acc, 0
+    def _generate_coaching_notes(self, accuracy: float) -> tuple[list[str], list[str]]:
+        did_well, to_improve = super()._generate_coaching_notes(accuracy)
+        if self.shallow_reps > 0:
+            to_improve.append("Sink slightly deeper into each lunge so your knee bends between 70° and 100°.")
+        return did_well, to_improve
 
 
-def live_lunges():
-    cap = cv2.VideoCapture(0)
-    pose = mp_pose.Pose()
-
-    total = correct = incorrect = 0
-    state = "UP"
-    min_angle = 180
-
-    while True:
-        ret, frame = cap.read()
-        if not ret: break
-
-        frame = cv2.resize(frame, (1280, 720))
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        res = pose.process(rgb)
-
-        if res.pose_landmarks:
-            lm = res.pose_landmarks.landmark
-            def P(i): return [lm[i].x, lm[i].y]
-
-            lh = P(mp_pose.PoseLandmark.LEFT_HIP)
-            lk = P(mp_pose.PoseLandmark.LEFT_KNEE)
-            la = P(mp_pose.PoseLandmark.LEFT_ANKLE)
-            
-            rh = P(mp_pose.PoseLandmark.RIGHT_HIP)
-            rk = P(mp_pose.PoseLandmark.RIGHT_KNEE)
-            ra = P(mp_pose.PoseLandmark.RIGHT_ANKLE)
-
-            l_angle = calculate_angle(lh, lk, la)
-            r_angle = calculate_angle(rh, rk, ra)
-
-            active_angle = min(l_angle, r_angle)
-
-            if active_angle < 120:
-                state = "DOWN"
-                if active_angle < min_angle:
-                    min_angle = active_angle
-            
-            if active_angle > 150 and state == "DOWN":
-                state = "UP"
-                total += 1
-                if 70 <= min_angle <= 100:
-                    correct += 1
-                else:
-                    incorrect += 1
-                min_angle = 180
-
-            mp_draw.draw_landmarks(frame, res.pose_landmarks, mp_pose.POSE_CONNECTIONS)
-
-        acc = (correct/total*100) if total else 0
-        cv2.putText(frame, f"Total: {total}", (20,40), cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,0),2)
-        cv2.putText(frame, f"Correct: {correct}", (20,90), cv2.FONT_HERSHEY_SIMPLEX,1,(0,200,0),2)
-        cv2.putText(frame, f"Incorrect: {incorrect}", (20,140), cv2.FONT_HERSHEY_SIMPLEX,1,(0,0,255),2)
-        cv2.putText(frame, f"Acc: {acc:.1f}%", (20,190), cv2.FONT_HERSHEY_SIMPLEX,1,(255,255,0),2)
-        cv2.putText(frame, f"State: {state}", (20,240), cv2.FONT_HERSHEY_SIMPLEX,1,(255,0,255),2)
-
-        yield frame, total, correct, incorrect, acc, []
-
-    cap.release()
+def process_lunges_video(uploaded_file) -> dict:
+    return run_video_analysis(
+        uploaded_file,
+        "lunges",
+        LungesAnalyzer(),
+        resize_to=(960, 540),
+    )
